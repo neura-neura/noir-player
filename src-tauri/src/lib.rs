@@ -110,6 +110,7 @@ struct EmbeddedSubtitleStream {
     index: usize,
     label: String,
     detail: String,
+    codec: String,
 }
 
 #[derive(Clone, serde::Serialize)]
@@ -937,6 +938,7 @@ fn fallback_subtitle_streams(app: &AppHandle, path: &str) -> Vec<EmbeddedSubtitl
             index: stream_index,
             label: format_stream_label("", &language, "Embedded", fallback_tracks.len()),
             detail: format_stream_detail(&language, &codec),
+            codec,
         });
     }
 
@@ -1335,6 +1337,7 @@ fn list_embedded_subtitle_streams(
                     index: stream.index,
                     label,
                     detail: detail_parts.join(" • "),
+                    codec,
                 }
             })
             .collect(),
@@ -1342,6 +1345,77 @@ fn list_embedded_subtitle_streams(
     };
 
     Ok(subtitle_streams)
+}
+
+// Raw SUP streams do not reliably seek in libmpv. Mux the original bitmap
+// packets into Matroska with their absolute timestamps and display sets intact.
+#[tauri::command]
+async fn prepare_pgs_subtitle(app: AppHandle, path: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let cache_dir = app
+            .path()
+            .app_local_data_dir()
+            .or_else(|_| app.path().temp_dir())
+            .map_err(|error| error.to_string())?
+            .join("subtitle-cache");
+        fs::create_dir_all(&cache_dir).map_err(|error| error.to_string())?;
+
+        let key = playback_cache_key(&path)?;
+        let cache_file = cache_dir.join(format!("{key:016x}-pgs.mks"));
+        if cache_file.is_file() {
+            return Ok(cache_file.to_string_lossy().into_owned());
+        }
+
+        let nonce = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_err(|error| error.to_string())?
+            .as_nanos();
+        let partial_file = cache_dir.join(format!("{key:016x}-{nonce}.partial.mks"));
+        let result = hidden_command(resolve_binary_path(&app, "ffmpeg.exe"))
+            .args([
+                "-v",
+                "error",
+                "-nostdin",
+                "-copyts",
+                "-f",
+                "sup",
+                "-i",
+                &path,
+                "-map",
+                "0:s:0",
+                "-c",
+                "copy",
+                "-avoid_negative_ts",
+                "disabled",
+                "-f",
+                "matroska",
+                "-y",
+            ])
+            .arg(&partial_file)
+            .output();
+
+        match result {
+            Ok(output) if output.status.success() => {
+                if let Err(error) = fs::rename(&partial_file, &cache_file) {
+                    let _ = fs::remove_file(&partial_file);
+                    if !cache_file.is_file() {
+                        return Err(error.to_string());
+                    }
+                }
+                Ok(cache_file.to_string_lossy().into_owned())
+            }
+            Ok(output) => {
+                let _ = fs::remove_file(&partial_file);
+                Err(String::from_utf8_lossy(&output.stderr).trim().to_owned())
+            }
+            Err(error) => {
+                let _ = fs::remove_file(&partial_file);
+                Err(error.to_string())
+            }
+        }
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -1752,6 +1826,7 @@ pub fn run() {
             prepare_video_playback_source,
             list_embedded_subtitle_streams,
             list_embedded_audio_streams,
+            prepare_pgs_subtitle,
             extract_embedded_subtitle_stream,
             extract_embedded_audio_stream,
             save_subtitle_to_downloads,

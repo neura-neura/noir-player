@@ -142,6 +142,7 @@ type NativeSubtitleTrackOption = {
   label: string;
   detail: string;
   source: 'html-track' | 'media-stream';
+  codec?: string;
 };
 
 type NativeAudioTrackOption = {
@@ -301,26 +302,6 @@ function hexToRgbTuple(hexColor: string): string {
   const blue = Number.parseInt(normalized.slice(4, 6), 16);
 
   return `${red} ${green} ${blue}`;
-}
-
-function normalizeHexColor(hexColor: string): string {
-  const rawHex = hexColor.replace('#', '').trim();
-  const expandedHex =
-    rawHex.length === 3
-      ? rawHex
-          .split('')
-          .map((segment) => segment + segment)
-          .join('')
-      : rawHex;
-
-  return /^[0-9a-f]{6}$/i.test(expandedHex) ? expandedHex : 'ffffff';
-}
-
-function toMpvColor(hexColor: string, alpha = 1): string {
-  const alphaHex = Math.round(clamp(alpha, 0, 1) * 255)
-    .toString(16)
-    .padStart(2, '0');
-  return `#${alphaHex}${normalizeHexColor(hexColor)}`.toUpperCase();
 }
 
 function restoreClassicDefaultStyle(
@@ -1056,7 +1037,6 @@ export default function App() {
   const externalAudioRef = useRef<HTMLAudioElement | null>(null);
   const injectedSubtitleTrackRef = useRef<HTMLTrackElement | null>(null);
   const injectedSubtitleObjectUrlRef = useRef<string | null>(null);
-  const nativeExternalSubtitlePathRef = useRef<string | null>(null);
   const nativeSubtitleDisplayModeRef = useRef<NativeSubtitleDisplayMode | null>(
     null,
   );
@@ -1263,7 +1243,6 @@ export default function App() {
   const loadRemoteFontStylesheetEvent = useStableEvent(loadRemoteFontStylesheet);
   const handleDroppedPathEvent = useStableEvent(handleDroppedPath);
   const openInspectorEvent = useStableEvent(openInspector);
-  const applyNativeSubtitleStyleEvent = useStableEvent(applyNativeSubtitleStyle);
   const autoLoadMatchingSubtitleEvent = useStableEvent(autoLoadMatchingSubtitle);
 
   useEffect(() => {
@@ -1538,7 +1517,6 @@ export default function App() {
     subtitleSelectionRevisionRef.current += 1;
     autoMatchedSubtitlePathRef.current = null;
     setSubtitleTrack(null);
-    nativeExternalSubtitlePathRef.current = null;
     nativeSubtitleDisplayModeRef.current = null;
     setNativeSubtitleTracks([]);
     setNativeAudioTracks([]);
@@ -2224,25 +2202,6 @@ export default function App() {
     }
   }, [mpvTimePos, subtitleTrack, syncOffsetMs, updateSubtitleCueEvent, videoSource?.kind]);
 
-  useEffect(() => {
-    if (
-      !isNativeMpvSource ||
-      mpvStatus !== 'ready' ||
-      nativeSubtitleDisplayModeRef.current !== 'native' ||
-      !nativeExternalSubtitlePathRef.current
-    ) {
-      return;
-    }
-
-    void applyNativeSubtitleStyleEvent();
-  }, [
-    applyNativeSubtitleStyleEvent,
-    isNativeMpvSource,
-    mpvStatus,
-    subtitleStyle,
-    subtitleTrack,
-  ]);
-
   function openVideoFromFile(file: File) {
     const nativePath = (file as File & { path?: string }).path;
     if (nativePath && isVideoFileName(file.name)) {
@@ -2847,8 +2806,7 @@ export default function App() {
   async function clearNativeSubtitleTracksNow(
     hideNativeTrack = true,
   ): Promise<void> {
-    // `sub-add`/`sub-remove` are unstable in the distributed Windows wrapper.
-    // Keep the native track hidden while the host owns parsed cues and style.
+    // Keep native subtitles hidden while the host owns parsed text cues.
     if (hideNativeTrack) {
       await setMpvProperty('sid', 'no').catch(() => undefined);
     }
@@ -2861,64 +2819,6 @@ export default function App() {
     }
 
     await enqueueNativeSubtitleOperation(clearNativeSubtitleTracksNow);
-  }
-
-  async function applyNativeSubtitleStyleNow(): Promise<void> {
-    if (
-      mpvStatusRef.current !== 'ready' ||
-      !nativeSourceRef.current ||
-      nativeSubtitleDisplayModeRef.current !== 'native'
-    ) {
-      return;
-    }
-
-    const backgroundOpacity = clamp(subtitleStyle.backgroundOpacity, 0, 1);
-    const properties: Array<readonly [string, string | number | boolean]> = [
-      ['sub-font-size', clamp(subtitleStyle.fontSize, 8, 160)],
-      ['sub-font', getFontLabel(subtitleStyle.fontFamily)],
-      ['sub-color', toMpvColor(subtitleStyle.textColor)],
-      ['sub-back-color', toMpvColor(subtitleStyle.backgroundColor, backgroundOpacity)],
-      [
-        'sub-outline-color',
-        toMpvColor(subtitleStyle.outlineColor),
-      ],
-      [
-        'sub-shadow-color',
-        toMpvColor('#000000', subtitleStyle.textShadow ? 0.78 : 0),
-      ],
-      [
-        'sub-border-style',
-        backgroundOpacity > 0 ? 'background-box' : 'outline-and-shadow',
-      ],
-      ['sub-outline-size', subtitleStyle.outlineWidth],
-      [
-        'sub-shadow-offset',
-        subtitleStyle.textShadow ? clamp(subtitleStyle.paddingY / 3, 0, 12) : 0,
-      ],
-      ['sub-pos', clamp(100 - subtitleStyle.bottomOffset, 0, 100)],
-      [
-        'sub-margin-x',
-        subtitleStyle.useCustomMaxWidth
-          ? clamp(Math.round((100 - subtitleStyle.maxWidth) * 10), 0, 1_000)
-          : 0,
-      ],
-      ['sub-spacing', clamp(subtitleStyle.letterSpacing, -10, 10)],
-      ['sub-bold', subtitleStyle.fontWeight >= 600],
-    ];
-
-    // Keep native bridge calls serialized. Slider controls can emit several
-    // updates in one frame and the wrapper is not re-entrant for properties.
-    for (const [property, value] of properties) {
-      await setMpvProperty(property, value).catch(() => undefined);
-    }
-  }
-
-  async function applyNativeSubtitleStyle(): Promise<void> {
-    if (mpvStatus !== 'ready' || !nativeExternalSubtitlePathRef.current) {
-      return;
-    }
-
-    await enqueueNativeSubtitleOperation(applyNativeSubtitleStyleNow);
   }
 
   async function loadNativeExternalSubtitle(
@@ -2935,6 +2835,11 @@ export default function App() {
         return;
       }
 
+      const playbackPath = displayMode === 'native' && /\.(pgs|sup)$/i.test(path)
+        ? await invoke<string>('prepare_pgs_subtitle', { path })
+        : path;
+      if (!isOperationCurrent()) return;
+
       // Always hide an existing mpv selection before installing the host
       // track. Otherwise an exact-basename sidecar can remain underneath the
       // React overlay and every manually loaded subtitle is rendered twice.
@@ -2944,26 +2849,11 @@ export default function App() {
       }
 
       if (displayMode === 'native') {
-        const separatorIndex = Math.max(
-          path.lastIndexOf('\\'),
-          path.lastIndexOf('/'),
-        );
-        const subtitleDirectory =
-          separatorIndex >= 0 ? path.slice(0, separatorIndex) : '.';
-        await setMpvProperty('sub-file-paths', subtitleDirectory);
-        await setMpvProperty('sub-auto', 'all');
-        await mpvCommand('rescan-external-files', ['reselect']);
+        await mpvCommand('sub-add', [playbackPath, 'select']);
+        if (!isOperationCurrent()) return;
+        await setMpvProperty('sub-delay', syncOffsetMs / 1000);
+        await setMpvProperty('sub-visibility', subtitlesVisible);
       }
-      if (!isOperationCurrent()) {
-        return;
-      }
-
-      if (displayMode === 'native') {
-        await setMpvProperty('sub-delay', syncOffsetMs / 1000).catch(
-          () => undefined,
-        );
-      }
-      nativeExternalSubtitlePathRef.current = path;
       nativeSubtitleDisplayModeRef.current = displayMode;
     });
   }
@@ -3094,7 +2984,7 @@ export default function App() {
   async function refreshMediaSubtitleTracks(videoPath: string) {
     try {
       const mediaStreams = await invoke<
-        Array<{ index: number; label: string; detail: string }>
+        Array<{ index: number; label: string; detail: string; codec?: string }>
       >('list_embedded_subtitle_streams', {
         path: videoPath,
       });
@@ -3260,7 +3150,45 @@ export default function App() {
 
       setNotice(messages.notices.embeddedSubtitleLoading(trackOption.label));
 
+      const selectionRevision = ++subtitleSelectionRevisionRef.current;
+      const videoPath = videoSource.path;
+      const isCurrentSelection = () =>
+        selectionRevision === subtitleSelectionRevisionRef.current &&
+        areFilePathsEqual(currentVideoPathRef.current, videoPath);
+
       try {
+        if (isNativeMpvSource && /^(hdmv_pgs_subtitle|pgs|dvd_subtitle|dvb_subtitle|xsub)$/i.test(trackOption.codec || '')) {
+          await enqueueNativeSubtitleOperation(async () => {
+            if (!isCurrentSelection()) return;
+            const count = await getMpvProperty('track-list/count', 'int64') || 0;
+            let id: number | null = null;
+            for (let index = 0; index < count; index += 1) {
+              const prefix = `track-list/${index}`;
+              if (await getMpvProperty(`${prefix}/type`, 'string') !== 'sub') continue;
+              if (await getMpvProperty(`${prefix}/external`, 'flag')) continue;
+              if (await getMpvProperty(`${prefix}/ff-index`, 'int64') === trackOption.index) {
+                id = await getMpvProperty(`${prefix}/id`, 'int64');
+                break;
+              }
+            }
+            if (id === null) throw new Error('Embedded bitmap subtitle track unavailable.');
+            if (!isCurrentSelection()) return;
+            // The native wrapper accepts track selectors as strings.
+            await setMpvProperty('sid', String(id));
+            await setMpvProperty('sub-delay', syncOffsetMs / 1000);
+            await setMpvProperty('sub-visibility', subtitlesVisible);
+            nativeSubtitleDisplayModeRef.current = 'native';
+          });
+          if (!isCurrentSelection()) return;
+          disableEmbeddedTextTracks();
+          setSubtitleTrack({ fileName: `${videoSource.fileName} - ${trackOption.label}`, cues: [], rawText: '' });
+          setActiveEmbeddedTrackId(trackOption.id);
+          setActiveCueIndex(-1);
+          setPanelTab('load');
+          setPanelVisible(true);
+          setNotice(messages.notices.embeddedSubtitleSelected(trackOption.label));
+          return;
+        }
         const subtitleTrackText = await invoke<string>('extract_embedded_subtitle_stream', {
           path: videoSource.path,
           streamIndex: trackOption.index,
@@ -3271,6 +3199,9 @@ export default function App() {
           return;
         }
 
+        if (!isCurrentSelection()) return;
+        if (isNativeMpvSource) await loadNativeExternalSubtitle(videoPath, 'overlay', isCurrentSelection);
+        if (!isCurrentSelection()) return;
         disableEmbeddedTextTracks();
         setSubtitleTrack({
           fileName: `${videoSource.fileName} - ${trackOption.label}.vtt`,
@@ -3283,7 +3214,7 @@ export default function App() {
         setPanelVisible(true);
         setNotice(messages.notices.embeddedSubtitleSelected(trackOption.label));
       } catch {
-        setNotice(messages.notices.embeddedSubtitleMissing);
+        if (isCurrentSelection()) setNotice(messages.notices.embeddedSubtitleMissing);
       }
 
       return;
@@ -3371,6 +3302,9 @@ export default function App() {
     try {
       // SUP/PGS and IDX are image-based subtitle formats. They have no text
       // cues for the browser parser, but libmpv can render them natively.
+      if (nativeOnlySubtitle && !nativeSubtitlePath) {
+        throw new Error(messages.notices.embeddedSubtitleMissing);
+      }
       const nextTrack = nativeOnlySubtitle
         ? { fileName: file.name, cues: [], rawText: '' }
         : await loadSubtitleTrack(file);
@@ -3388,7 +3322,7 @@ export default function App() {
       setSubtitleTrack(nextTrack);
       setActiveEmbeddedTrackId(null);
       if (!options?.automatic) {
-        setPanelTab('style');
+        setPanelTab(nativeOnlySubtitle ? 'load' : 'style');
         setPanelVisible(true);
       }
       setNotice(messages.notices.subtitleLoaded(nextTrack.fileName));
@@ -3694,7 +3628,6 @@ export default function App() {
     if (isNativeMpvSource) {
       await clearNativeSubtitleTracks();
       await setMpvProperty('sub-delay', 0).catch(() => undefined);
-      nativeExternalSubtitlePathRef.current = null;
       nativeSubtitleDisplayModeRef.current = null;
     }
     setSubtitleTrack(null);
@@ -3886,8 +3819,7 @@ export default function App() {
     setSyncOffsetMs(nextOffset);
     if (
       isNativeMpvSource &&
-      nativeSubtitleDisplayModeRef.current === 'native' &&
-      nativeExternalSubtitlePathRef.current
+      nativeSubtitleDisplayModeRef.current === 'native'
     ) {
       void setMpvProperty('sub-delay', nextOffset / 1000).catch(() => undefined);
     }
@@ -5844,7 +5776,9 @@ export default function App() {
                         </strong>
                         <span>
                           {subtitleTrack
-                            ? messages.panel.cuesReady(subtitleTrack.cues.length)
+                            ? nativeSubtitleDisplayModeRef.current === 'native'
+                              ? messages.panel.bitmapSubtitleReady
+                              : messages.panel.cuesReady(subtitleTrack.cues.length)
                             : messages.panel.dropHint}
                         </span>
                       </div>

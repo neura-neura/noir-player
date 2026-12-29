@@ -91,6 +91,7 @@ export type AppMessages = {
     loadedFile: (fileName: string) => string;
     emptyDrop: string;
     cuesReady: (cueCount: number) => string;
+    bitmapSubtitleReady: string;
     dropHint: string;
     selectSubtitle: string;
     processing: string;
